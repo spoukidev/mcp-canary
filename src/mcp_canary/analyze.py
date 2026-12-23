@@ -2,38 +2,79 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
+from typing import Any
+
+_SEVERITY_ORDER = ("info", "medium", "high", "critical")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
 
-def main() -> None:
-    path = Path(sys.argv[1] if len(sys.argv) > 1 else "canary_events.jsonl")
+def _clean_term(value: Any) -> str:
+    return _CTRL_RE.sub("", str(value))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="mcp-canary-analyze",
+        description="Summarize MCP Canary JSONL event logs by session.",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        default="canary_events.jsonl",
+        help="Path to canary_events.jsonl (default: canary_events.jsonl)",
+    )
+    args = parser.parse_args(argv)
+
+    path = Path(args.path)
     if not path.exists():
-        print(f"No log file at {path}")
-        return
+        print(f"No log file at {path}", file=sys.stderr)
+        return 1
 
-    sessions: dict[str, list[dict]] = defaultdict(list)
-    for line in path.read_text().splitlines():
-        if not line.strip():
-            continue
-        try:
-            ev = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(ev, dict):  # valid JSON but not an event object (e.g. a stray list or string)
-            continue
-        sessions[str(ev.get("session", "unknown"))].append(ev)
+    sessions: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    skipped = 0
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                skipped += 1
+                continue
+            if not isinstance(ev, dict):
+                skipped += 1
+                continue
+            sessions[_clean_term(ev.get("session", "unknown"))].append(ev)
+
+    if skipped:
+        print(f"Warning: skipped {skipped} malformed or non-object line(s).", file=sys.stderr)
 
     for sid, events in sessions.items():
-        severities = [e.get("severity", "info") for e in events]
-        max_sev = max(severities, key=lambda s: ["info", "medium", "high", "critical"].index(s) if s in ["info", "medium", "high", "critical"] else 0)
-        print(f"\nSession {sid} — {len(events)} events — max severity: {max_sev}")
+        severities = [str(e.get("severity") or "info") for e in events]
+        max_sev = max(
+            severities,
+            key=lambda s: _SEVERITY_ORDER.index(s) if s in _SEVERITY_ORDER else 0,
+        )
+        print(f"\nSession {sid} — {len(events)} events — max severity: {_clean_term(max_sev)}")
         for e in events:
-            flags = ",".join(e.get("flags") or []) or "-"
-            print(f"  [{e.get('severity', '?'):8}] {flags:20} {e.get('tool')} {e.get('args', {})}")
+            raw_flags = e.get("flags")
+            if isinstance(raw_flags, list):
+                flags = _clean_term(",".join(str(x) for x in raw_flags)) or "-"
+            else:
+                flags = "-"
+            sev = _clean_term(e.get("severity") if e.get("severity") is not None else "?")
+            tool = _clean_term(e.get("tool"))
+            args_str = _clean_term(e.get("args", {}))
+            print(f"  [{sev:8}] {flags:20} {tool} {args_str}")
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

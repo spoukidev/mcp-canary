@@ -2,7 +2,7 @@ services:
   canary:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
       - canary-data:/data
     environment:
